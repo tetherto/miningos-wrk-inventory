@@ -8,6 +8,8 @@ const {
   WORK_ORDER_TYPES,
   WORK_ORDER_DEFAULT_PREFIX,
   WORK_ORDER_FILE_MAX_BYTES_DEFAULT,
+  WORK_ORDER_FILE_SINGLE_MAX_BYTES_DEFAULT,
+  WORK_ORDER_FILE_UPLOAD_TTL_MS_DEFAULT,
   WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT,
   FILE_RPC_METHODS
 } = require('../../workers/lib/constants')
@@ -57,6 +59,7 @@ function newFileRack ({ slave = false, blobs } = {}) {
   r.mem = { things: {} }
   r.ctx = { slave }
   r.workOrderFileMaxBytes = 10 * 1024 * 1024
+  r.workOrderFileSingleMaxBytes = 10 * 1024 * 1024
   r.workOrderFileMimeAllowlist = new Set(['text/plain'])
   r.workOrderBlobs = blobs || {
     put: async () => ({ blockOffset: 0, byteOffset: 0, blockLength: 1, byteLength: 4 }),
@@ -92,10 +95,13 @@ test('wo-start: _start wires counters, blobs, default file limits and RPC handle
 
   const respondCalls = []
   const handleReplyCalls = []
+  const intervals = []
 
   try {
     const r = Object.create(WrkWorkOrderRack.prototype)
     r.conf = { thing: {} }
+    r.ctx = { slave: false }
+    r.interval_0 = { add: (key) => intervals.push(key) }
     r.db = { sub: () => new MockBee() }
     r.store_s1 = { getCore: () => ({ ready: async () => {} }) }
     r.net_r0 = {
@@ -110,6 +116,10 @@ test('wo-start: _start wires counters, blobs, default file limits and RPC handle
     t.ok(r.workOrderCounters, 'workOrderCounters is set')
     t.ok(r.workOrderBlobs, 'workOrderBlobs is set')
     t.is(r.workOrderFileMaxBytes, WORK_ORDER_FILE_MAX_BYTES_DEFAULT)
+    t.is(r.workOrderFileSingleMaxBytes, WORK_ORDER_FILE_SINGLE_MAX_BYTES_DEFAULT)
+    t.is(r.workOrderFileUploadTtlMs, WORK_ORDER_FILE_UPLOAD_TTL_MS_DEFAULT)
+    t.ok(r.workOrderUploads, 'workOrderUploads is set')
+    t.alike(intervals, ['sweepWorkOrderUploads'], 'upload sweep scheduled on the master')
     t.alike([...r.workOrderFileMimeAllowlist], WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT)
 
     t.is(respondCalls.length, FILE_RPC_METHODS.length)
@@ -128,6 +138,7 @@ test('wo-start: _start honors caller-supplied prefix and file limits from conf',
   const parent = WrkInventoryRack.prototype
   const original = parent._start
   parent._start = function (cb) { cb() }
+  const intervals = []
 
   try {
     const r = Object.create(WrkWorkOrderRack.prototype)
@@ -135,9 +146,14 @@ test('wo-start: _start honors caller-supplied prefix and file limits from conf',
       thing: {
         workOrderPrefix: 'CUSTOM',
         workOrderFileMaxBytes: 123,
+        workOrderFileSingleMaxBytes: 456,
+        workOrderFileUploadTtlMs: 789,
+        workOrderFileUploadSweepItvMs: 321,
         workOrderFileMimeAllowlist: ['application/x-custom']
       }
     }
+    r.ctx = { slave: false }
+    r.interval_0 = { add: (key, fn, itv) => intervals.push([key, itv]) }
     r.db = { sub: () => new MockBee() }
     r.store_s1 = { getCore: () => ({ ready: async () => {} }) }
     r.net_r0 = {
@@ -149,7 +165,33 @@ test('wo-start: _start honors caller-supplied prefix and file limits from conf',
 
     t.is(r.workOrderPrefix, 'CUSTOM')
     t.is(r.workOrderFileMaxBytes, 123)
+    t.is(r.workOrderFileSingleMaxBytes, 123, 'single-call cap never exceeds the file cap')
+    t.is(r.workOrderFileUploadTtlMs, 789)
+    t.alike(intervals, [['sweepWorkOrderUploads', 321]])
     t.alike([...r.workOrderFileMimeAllowlist], ['application/x-custom'])
+  } finally {
+    parent._start = original
+  }
+})
+
+test('wo-start: a rack setting only workOrderFileMaxBytes keeps it as the single-call cap', async (t) => {
+  const parent = WrkInventoryRack.prototype
+  const original = parent._start
+  parent._start = function (cb) { cb() }
+
+  try {
+    const r = Object.create(WrkWorkOrderRack.prototype)
+    r.conf = { thing: { workOrderFileMaxBytes: 20 * 1024 * 1024 } }
+    r.ctx = { slave: false }
+    r.interval_0 = { add: () => {} }
+    r.db = { sub: () => new MockBee() }
+    r.store_s1 = { getCore: () => ({ ready: async () => {} }) }
+    r.net_r0 = { rpcServer: { respond: () => {} }, handleReply: async () => {} }
+
+    await new Promise((resolve) => r._start(resolve))
+
+    t.is(r.workOrderFileMaxBytes, 20 * 1024 * 1024)
+    t.is(r.workOrderFileSingleMaxBytes, 20 * 1024 * 1024, 'whole-file store and load keep the configured size')
   } finally {
     parent._start = original
   }
@@ -474,9 +516,9 @@ test('wo-file: storeFile rejects a disallowed mime type', async (t) => {
   )
 })
 
-test('wo-file: storeFile rejects content larger than workOrderFileMaxBytes', async (t) => {
+test('wo-file: storeFile rejects a single-call file larger than workOrderFileSingleMaxBytes', async (t) => {
   const r = newFileRack()
-  r.workOrderFileMaxBytes = 2
+  r.workOrderFileSingleMaxBytes = 2
   r.mem.things = { 'wo-1': { id: 'wo-1', info: {} } }
   const contentBase64 = Buffer.from('this is definitely too large').toString('base64')
   await t.exception(
@@ -626,4 +668,174 @@ test('wo-comment: listThings filters comments by commentsKind', (t) => {
   const all = r.listThings({})
   t.is(all[0].comments.length, 3, 'no filter without commentsKind')
   t.is(r.mem.things['wo-1'].comments.length, 3, 'stored comments untouched')
+})
+
+const LOCKED_INFO = { locked: true, lockedBy: 'mgr@x', lockedAt: 1 }
+
+test('wo-lock: _validateRegisterThing always creates an unlocked WO', (t) => {
+  const r = newRack()
+  const valid = { info: { type: 1, deviceType: 'miner', deviceModel: 'm', deviceIdentifier: 'd', locked: true, lockedBy: 'x', lockedAt: 5 } }
+  r._validateRegisterThing(valid)
+  t.is(valid.info.locked, false)
+  t.is(valid.info.lockedBy, null)
+  t.is(valid.info.lockedAt, null)
+})
+
+test('wo-lock: a lock-only update locks a WO of any status and stamps lockedBy / lockedAt', (t) => {
+  const r = newRack()
+  r.mem.things = {
+    open: { id: 'open', info: { type: 5, status: WORK_ORDER_STATUSES.OPEN } },
+    closed: { id: 'closed', info: { type: 3, status: WORK_ORDER_STATUSES.CLOSED } },
+    cancelled: { id: 'cancelled', info: { type: 4, status: WORK_ORDER_STATUSES.CANCELLED } }
+  }
+
+  for (const id of ['open', 'closed', 'cancelled']) {
+    const before = Date.now()
+    const req = { id, user: 'mgr@x', actionId: 'a-1', info: { locked: true, lockedBy: 'forged', lockedAt: 1 } }
+    r._validateUpdateThing(req)
+    t.is(req.info.locked, true, `${id}: locked`)
+    t.is(req.info.lockedBy, 'mgr@x', `${id}: lockedBy comes from the request user, not the payload`)
+    t.ok(req.info.lockedAt >= before, `${id}: lockedAt stamped by the worker`)
+  }
+
+  const anon = { id: 'open', info: { locked: true } }
+  r._validateUpdateThing(anon)
+  t.is(anon.info.lockedBy, null, 'lockedBy is null without a request user')
+})
+
+test('wo-lock: a locked WO rejects every update except a lock-only unlock', (t) => {
+  const r = newRack()
+  r.mem.things = {
+    open: { id: 'open', info: { type: 5, status: WORK_ORDER_STATUSES.OPEN, ...LOCKED_INFO } },
+    closed: { id: 'closed', info: { type: 3, status: WORK_ORDER_STATUSES.CLOSED, ...LOCKED_INFO } }
+  }
+  const rejected = [
+    { id: 'open', info: { issue: 'x' } },
+    { id: 'open', info: { status: WORK_ORDER_STATUSES.CLOSED } },
+    { id: 'open', info: { status: WORK_ORDER_STATUSES.CANCELLED } },
+    { id: 'open', info: { assignedTo: 'tech@x' } },
+    { id: 'open', info: { files: [] } },
+    { id: 'open', info: { partsMoves: [] } },
+    { id: 'open', info: { locked: true } },
+    { id: 'open', info: { locked: false, issue: 'x' } },
+    { id: 'open', info: { locked: false }, forceOverwrite: true },
+    { id: 'open', info: { locked: false }, comment: 'unlocking', user: 'mgr@x' },
+    { id: 'open', info: { locked: false }, tags: ['t'] },
+    { id: 'open', info: { locked: 'false' } },
+    { id: 'open', opts: { a: 1 } },
+    { id: 'closed', info: { status: WORK_ORDER_STATUSES.OPEN } },
+    { id: 'closed', info: { warranty: null } }
+  ]
+  for (const req of rejected) {
+    t.exception(() => r._validateUpdateThing(req), /ERR_WO_LOCKED/, JSON.stringify(req))
+  }
+})
+
+test('wo-lock: unlock clears lockedBy / lockedAt and restores normal behaviour', (t) => {
+  const r = newRack()
+  r.mem.things = {
+    closed: { id: 'closed', info: { type: 3, status: WORK_ORDER_STATUSES.CLOSED, ...LOCKED_INFO } }
+  }
+
+  const req = { id: 'closed', user: 'mgr@x', info: { locked: false } }
+  r._validateUpdateThing(req)
+  t.alike(req.info, { locked: false, lockedBy: null, lockedAt: null })
+
+  // mirror what the template writes back to mem after the update
+  Object.assign(r.mem.things.closed.info, req.info)
+  r._validateUpdateThing({ id: 'closed', info: { status: WORK_ORDER_STATUSES.OPEN } })
+  t.exception(
+    () => r._validateUpdateThing({ id: 'closed', info: { issue: 'x' } }),
+    /ERR_WO_INVALID_STATUS_TRANSITION/,
+    'the closed-WO guard applies again once unlocked'
+  )
+})
+
+test('wo-lock: locked must be a boolean', (t) => {
+  const r = newRack()
+  r.mem.things = { open: { id: 'open', info: { status: WORK_ORDER_STATUSES.OPEN } } }
+  t.exception(() => r._validateUpdateThing({ id: 'open', info: { locked: 'yes' } }), /ERR_WO_LOCK_INVALID/)
+  t.exception(() => r._validateUpdateThing({ id: 'open', info: { locked: 1, lockedBy: 'x' } }), /ERR_WO_LOCK_INVALID/)
+})
+
+test('wo-lock: an ordinary update cannot write any lock field', (t) => {
+  const r = newRack()
+  r.mem.things = { open: { id: 'open', info: { status: WORK_ORDER_STATUSES.OPEN } } }
+  for (const locked of [true, false, 'yes']) {
+    const req = { id: 'open', info: { issue: 'x', locked, lockedBy: 'forged', lockedAt: 1 } }
+    r._validateUpdateThing(req)
+    t.alike(req.info, { issue: 'x' }, `locked: ${JSON.stringify(locked)} is dropped, not applied`)
+  }
+})
+
+test('wo-lock: an unlocked WO keeps its existing update rules', (t) => {
+  const r = newRack()
+  r.mem.things = {
+    open: { id: 'open', info: { status: WORK_ORDER_STATUSES.OPEN, locked: false, lockedBy: null, lockedAt: null } },
+    legacy: { id: 'legacy', info: { status: WORK_ORDER_STATUSES.OPEN } }
+  }
+  r._validateUpdateThing({ id: 'open', info: { issue: 'x' } })
+  r._validateUpdateThing({ id: 'legacy', info: { status: WORK_ORDER_STATUSES.CLOSED } })
+  r._validateUpdateThing({ id: 'open', info: { locked: false } })
+  t.pass('edits and no-op unlocks pass; WOs stored before the lock field are unlocked')
+})
+
+function lockCommentRack (opts) {
+  const r = newCommentRack(opts)
+  const wo = r.mem.things['wo-1']
+  wo.info = { ...wo.info, ...LOCKED_INFO }
+  wo.comments = [{ id: 'c-1', ts: 1, comment: 'seen', user: 'tech@x', kind: 'note' }]
+  r.things.data.set('wo-1', JSON.stringify(wo))
+  return r
+}
+
+test('wo-lock: comment create, edit and delete are rejected on a locked WO', async (t) => {
+  const r = lockCommentRack()
+  await t.exception(() => r.saveThingComment({ thingId: 'wo-1', comment: 'x', user: 'tech@x', kind: 'note' }), /ERR_WO_LOCKED/)
+  await t.exception(() => r.saveThingComment({ thingId: 'wo-1', comment: 'x', user: 'tech@x' }), /ERR_WO_LOCKED/)
+  await t.exception(() => r.editThingComment({ thingId: 'wo-1', id: 'c-1', comment: 'y', user: 'tech@x' }), /ERR_WO_LOCKED/)
+  await t.exception(() => r.deleteThingComment({ thingId: 'wo-1', id: 'c-1', user: 'tech@x' }), /ERR_WO_LOCKED/)
+
+  const stored = JSON.parse(r.things.data.get('wo-1'))
+  t.alike(stored.comments.map((c) => c.comment), ['seen'], 'comments untouched')
+})
+
+test('wo-lock: comment edit and delete work once the WO is unlocked', async (t) => {
+  const r = lockCommentRack()
+  const wo = r.mem.things['wo-1']
+  wo.info = { ...wo.info, locked: false, lockedBy: null, lockedAt: null }
+  r.things.data.set('wo-1', JSON.stringify(wo))
+  await r.editThingComment({ thingId: 'wo-1', id: 'c-1', comment: 'edited', user: 'tech@x' })
+  t.is(JSON.parse(r.things.data.get('wo-1')).comments[0].comment, 'edited')
+  await r.deleteThingComment({ thingId: 'wo-1', id: 'c-1', user: 'tech@x' })
+  t.is(JSON.parse(r.things.data.get('wo-1')).comments.length, 0)
+})
+
+test('wo-lock: comment writes keep slave and not-found errors ahead of the lock', async (t) => {
+  const slave = lockCommentRack({ slave: true })
+  await t.exception(() => slave.saveThingComment({ thingId: 'wo-1', comment: 'x', user: 'u', kind: 'note' }), /ERR_SLAVE_BLOCK/)
+  const r = lockCommentRack()
+  await t.exception(() => r.editThingComment({ thingId: 'wo-2', id: 'c-1', comment: 'x', user: 'u' }), /ERR_THING_NOTFOUND/)
+})
+
+test('wo-lock: storeFile and removeFile are rejected on a locked WO; loadFile still works', async (t) => {
+  const calls = []
+  const r = newFileRack({
+    blobs: {
+      put: async () => { calls.push('put'); return {} },
+      get: async () => Buffer.from('data'),
+      clear: async () => { calls.push('clear') }
+    }
+  })
+  r.mem.things = { 'wo-1': { id: 'wo-1', info: { ...LOCKED_INFO, files: [{ id: 'f-1', blobRef: {} }] } } }
+
+  await t.exception(
+    () => r.storeFile({ ...WO_FILE, workOrderId: 'wo-1', mime: 'text/plain', contentBase64: Buffer.from('hi').toString('base64') }),
+    /ERR_WO_LOCKED/
+  )
+  await t.exception(() => r.removeFile({ ...WO_FILE, workOrderId: 'wo-1', fileId: 'f-1' }), /ERR_WO_LOCKED/)
+  t.alike(calls, [], 'no blob written or cleared')
+
+  const loaded = await r.loadFile({ ...WO_FILE, workOrderId: 'wo-1', fileId: 'f-1' })
+  t.is(loaded.contentBase64, Buffer.from('data').toString('base64'))
 })

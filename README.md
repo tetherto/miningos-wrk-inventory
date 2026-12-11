@@ -74,6 +74,19 @@ Optional. The `hbm` block describes the ACME container tanks and is read by the 
 
 A worker with a malformed block, or a `global.config.json` it cannot parse, stops at start with `ERR_HBM_CONFIG_INVALID` and the reason. A worker without the block runs with the tank rules off. Deploy the same block to all three part workers; `getWrkConf` returns it to callers.
 
+### Work Order Files (config/base.thing.json)
+
+Optional keys read by the work order worker. All sizes are in bytes.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `workOrderFileMaxBytes` | 50 MiB | Largest file, in either upload mode |
+| `workOrderFileSingleMaxBytes` | `workOrderFileMaxBytes` if set, else 10 MiB | Largest file `storeFile` accepts in one call and `loadFile` returns without a range. Never above `workOrderFileMaxBytes` |
+| `workOrderFileUploadTtlMs` | 15 min | How long an unfinished chunk upload lives after its last chunk |
+| `workOrderFileUploadSweepItvMs` | 60 s | How often expired chunk uploads are cleared |
+| `workOrderFileMimeAllowlist` | images, PDF, text, CSV, JSON, zip, rar | Accepted MIME types. Zip and rar uploads must start with an archive signature |
+| `workOrderCloseChecks` | `false` | Turns on the repair close checks (see [Work Order Close Rules](#work-order-close-rules)). Turn it on with the UI release that sends `confirmedIssues` |
+
 ## Starting the Worker
 
 The inventory worker supports multiple specialized types for different part categories.
@@ -215,6 +228,26 @@ With the `hbm` block configured, a part in the container location is no longer a
 
 A part in the container whose `info.pos` does not name a seat of a configured tank is counted in neither. Without the `hbm` block the stats are unchanged and `seated_parts_tank_group_cnt` is not written. The ork needs a `seated_parts_tank_group_cnt_aggr` entry in its `aggr.stats.json` to serve the count.
 
+### Work Order Close Rules
+
+`info.confirmedIssues` is a list of keys from `WORK_ORDER_CONFIRMED_ISSUES` in `workers/lib/constants.js`: 5 parents and 15 subcategories. Only subcategory keys are stored, each prefixed by its parent (`cb_replace.erratic_behavior`, `psu_replace.erratic_behavior`); labels are not stored. Every write that carries the field must send an array of known keys without duplicates, else `ERR_WO_CONFIRMED_ISSUES_INVALID`.
+
+With `workOrderCloseChecks` on, a repair work order (type `3`, `4` or `5`) going to `closed`, by update or by registering it closed, must pass these checks against the work order as it will be after the write:
+
+| Rule | Error |
+|------|-------|
+| `info.issue` is not empty | `ERR_WO_CLOSE_ISSUE_REQUIRED` |
+| `info.confirmedIssues` has at least one key | `ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED` |
+| With `other.clarify_in_remarks` selected, the work order has a comment of kind `note` | `ERR_WO_CLOSE_REMARKS_REQUIRED` |
+
+Register and Move work orders, and cancelling, are not checked.
+
+A closed, unlocked repair work order accepts an update that changes only `confirmedIssues` without a reopen; other info fields may be resent with their stored values. The list may not become empty there (`ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED`). Every other edit still needs a reopen.
+
+The worker owns `info.closedAt`: it is stamped on the move to `closed` and nulled on reopen. A value sent by the caller is ignored, so a backfill keeps the original closure date and a reopen and re-close moves it.
+
+A work order is locked or unlocked only by a lock-only update: one whose `info` carries `locked` (a boolean, else `ERR_WO_LOCK_INVALID`) and no other field but `lockedBy` / `lockedAt`. The worker stamps `lockedBy` / `lockedAt` itself. Lock fields sent with any other update are dropped. A locked work order refuses every write except that unlock (`ERR_WO_LOCKED`).
+
 ## RPC Methods
 
 All RPC methods are exposed via Hyperswarm. Use `hp-rpc-cli` for testing.
@@ -329,6 +362,22 @@ hp-rpc-cli -s inventory -m listThings -d '{}'
   }
 ]
 ```
+
+### storeFile / loadFile / removeFile
+
+Work order worker only. Every call takes `type: "work_order"` and `workOrderId`. `storeFile` and `removeFile` are refused on a locked work order (`ERR_WO_LOCKED`), and `storeFile` is refused on a closed or cancelled one (`ERR_WO_INVALID_STATUS_TRANSITION`).
+
+**storeFile, single call:** `name`, `mime`, `contentBase64`, up to `workOrderFileSingleMaxBytes`. Returns the file meta (`id`, `name`, `mime`, `size`, `blobRef`, `ts`, `user`), which the caller adds to the work order's `info.files` with `updateThing`; `loadFile` and `removeFile` look files up there.
+
+**storeFile, chunk mode:** for files up to `workOrderFileMaxBytes`, in chunks of up to 8 MiB sent in order.
+- Chunk 0: `chunkIndex: 0`, `name`, `mime`, `contentBase64`. Returns `{ uploadId, chunkIndex, size }`.
+- Later chunks: `uploadId`, `chunkIndex`, `contentBase64`. Set `lastChunk: true` on the final chunk to get the file meta back.
+- Resending the last stored chunk (e.g. after a lost reply) returns the same ack. A chunk sent while the same upload is still writing fails with `ERR_FILE_UPLOAD_BUSY` and can be retried.
+- Other errors: `ERR_FILE_CHUNK_INVALID`, `ERR_FILE_CHUNK_OUT_OF_ORDER`, `ERR_FILE_CHUNK_TOO_LARGE`, `ERR_FILE_UPLOAD_NOT_FOUND` (unknown or expired upload), `ERR_FILE_TOO_LARGE`, `ERR_FILE_MIME_NOT_ALLOWED`, `ERR_FILE_SIGNATURE_MISMATCH`.
+
+**loadFile:** `fileId`. Without `offset` / `length` returns `{ contentBase64 }` for files up to `workOrderFileSingleMaxBytes`, else `ERR_FILE_RANGE_REQUIRED`. With them, returns up to 8 MiB as `{ contentBase64, offset, length, size }`; a bad range fails with `ERR_FILE_RANGE_INVALID`.
+
+**removeFile:** `fileId`. Returns `{ cleared }`.
 
 ## Development
 
